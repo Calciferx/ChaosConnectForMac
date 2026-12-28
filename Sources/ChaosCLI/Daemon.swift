@@ -418,7 +418,63 @@ final class ChaosDaemon {
 
             case "exec":
                 guard let command = req.command else { throw ChaosError.protocolError("缺少要执行的命令") }
-                try handleSingleExec(conn: conn, session: sess, command: command)
+                try handleSingleExec(conn: conn, session: sess, command: command, timeout: req.timeoutSeconds ?? 30.0)
+
+            case "wf_list":
+                let wf = ChaosWatchface(session: sess, files: fileClient)
+                let items = try wf.list()
+                try conn.sendJSON(DaemonEvent(type: "wf_list", watchfaces: items))
+
+            case "wf_install":
+                guard let local = req.localPath else {
+                    throw ChaosError.protocolError("缺少本地表盘文件路径")
+                }
+                let localURL = URL(fileURLWithPath: local)
+                guard FileManager.default.fileExists(atPath: localURL.path) else {
+                    throw ChaosError.protocolError("本地表盘文件不存在：\(local)")
+                }
+                let mode = WatchfaceInstallMode(rawValue: req.wfMode ?? "auto") ?? .auto
+                let wf = ChaosWatchface(session: sess, files: fileClient)
+                var cancelled = false
+                let res = try wf.install(
+                    localURL: localURL,
+                    mode: mode,
+                    overwrite: req.overwrite ?? false,
+                    select: req.wfSelect ?? true,
+                    autoReboot: req.wfReboot ?? true,
+                    shouldCancel: { cancelled },
+                    onProgress: { prog in
+                        do {
+                            try conn.sendJSON(DaemonEvent(type: "progress", completed: prog.completed, total: prog.total))
+                        } catch {
+                            cancelled = true
+                        }
+                    },
+                    onStatus: { text in
+                        try? conn.sendJSON(DaemonEvent(type: "status_msg", message: text))
+                    }
+                )
+                try conn.sendJSON(DaemonEvent(type: "wf_result", message: res.message, watchfaceResult: res))
+
+            case "wf_select":
+                guard let id = req.wfId else { throw ChaosError.protocolError("缺少表盘 ID") }
+                let wf = ChaosWatchface(session: sess, files: fileClient)
+                try wf.select(id: id)
+                try conn.sendJSON(DaemonEvent(type: "ok", message: "已切换到表盘：\(id)"))
+
+            case "wf_rm":
+                guard let id = req.wfId else { throw ChaosError.protocolError("缺少表盘 ID") }
+                let mode = WatchfaceInstallMode(rawValue: req.wfMode ?? "auto") ?? .auto
+                let wf = ChaosWatchface(session: sess, files: fileClient)
+                let res = try wf.remove(
+                    id: id,
+                    mode: mode,
+                    autoReboot: req.wfReboot ?? true,
+                    onStatus: { text in
+                        try? conn.sendJSON(DaemonEvent(type: "status_msg", message: text))
+                    }
+                )
+                try conn.sendJSON(DaemonEvent(type: "wf_result", message: res.message, watchfaceResult: res))
 
             default:
                 throw ChaosError.protocolError("未知命令：\(req.cmd)")
@@ -512,46 +568,11 @@ final class ChaosDaemon {
         readerGroup.wait()
     }
 
-    private func handleSingleExec(conn: LineSocket, session: ChaosSession, command: String) throws {
+    private func handleSingleExec(conn: LineSocket, session: ChaosSession, command: String, timeout: TimeInterval) throws {
         let term = ChaosTerminal(session: session)
-        _ = try term.open()
-        defer { term.close() }
-
-        // Drain initial prompt briefly
-        let warmupEnd = Date().addingTimeInterval(0.35)
-        while Date() < warmupEnd {
-            let pkt = try term.read()
-            if !pkt.bytes.isEmpty { break }
-            Thread.sleep(forTimeInterval: 0.05)
+        let exitCode = try term.exec(command, timeout: timeout) { chunk in
+            try conn.sendJSON(DaemonEvent(type: "nsh_out", dataBase64: chunk.base64EncodedString()))
         }
-
-        let marker = "__CHAOS_DONE_\(UInt32.random(in: 10000...99999))__"
-        let fullCmd = "\(command); echo \(marker)\n"
-        try term.send(Data(fullCmd.utf8))
-
-        var collected = Data()
-        let markerBytes = Data(marker.utf8)
-        let deadline = Date().addingTimeInterval(15.0)
-        while Date() < deadline {
-            let pkt = try term.read()
-            if !pkt.bytes.isEmpty {
-                collected.append(pkt.bytes)
-                if let range = collected.range(of: markerBytes) {
-                    // Strip echoed command line & marker line cleanly
-                    let out = collected.subdata(in: collected.startIndex..<range.lowerBound)
-                    if !out.isEmpty {
-                        try conn.sendJSON(DaemonEvent(type: "nsh_out", dataBase64: out.base64EncodedString()))
-                    }
-                    try conn.sendJSON(DaemonEvent(type: "ok"))
-                    return
-                }
-            }
-            if pkt.state == 3 || pkt.state == 4 { break }
-            Thread.sleep(forTimeInterval: 0.08)
-        }
-        if !collected.isEmpty {
-            try conn.sendJSON(DaemonEvent(type: "nsh_out", dataBase64: collected.base64EncodedString()))
-        }
-        try conn.sendJSON(DaemonEvent(type: "ok"))
+        try conn.sendJSON(DaemonEvent(type: "ok", exitCode: exitCode))
     }
 }

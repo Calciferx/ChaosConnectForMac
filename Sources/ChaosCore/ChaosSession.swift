@@ -1,13 +1,13 @@
 import Foundation
 
-public enum SessionPhase: String, Codable {
+public enum SessionPhase: String, Codable, Sendable {
     case disconnected = "DISCONNECTED"
     case handshaking = "HANDSHAKING"
     case awaitingApproval = "AWAITING_APPROVAL"
     case connected = "CONNECTED"
 }
 
-public struct SessionSnapshot: Codable, Equatable {
+public struct SessionSnapshot: Codable, Equatable, Sendable {
     public let phase: SessionPhase
     public let deviceName: String
     public let deviceAddress: String
@@ -79,7 +79,7 @@ public final class PendingRequest {
     }
 }
 
-public final class ChaosSession {
+public final class ChaosSession: @unchecked Sendable {
     public let transport: ChaosTransport
     public let deviceName: String
     public let deviceAddress: String

@@ -78,7 +78,20 @@ private final class RFCOMMDelegateProxy: NSObject, IOBluetoothRFCOMMChannelDeleg
     }
 }
 
-public final class MacBluetoothTransport: ChaosTransport {
+private final class DeviceAsyncProxy: NSObject {
+    var onConnectionComplete: ((IOReturn) -> Void)?
+    var onSDPComplete: ((IOReturn) -> Void)?
+
+    @objc func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        onConnectionComplete?(status)
+    }
+
+    @objc func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        onSDPComplete?(status)
+    }
+}
+
+public final class MacBluetoothTransport: ChaosTransport, @unchecked Sendable {
     public let maximumPacketBytes: Int = CcnCodec.maxWire
     public let device: IOBluetoothDevice
     public let deviceName: String
@@ -170,6 +183,151 @@ public final class MacBluetoothTransport: ChaosTransport {
         }
 
         return MacBluetoothTransport(device: device, channel: channel, channelID: chId, delegateProxy: proxy)
+    }
+
+    /// Non-blocking async connector safe for AppKit/SwiftUI `@MainActor` callers.
+    /// Never nests `RunLoop.current.run()` inside a `DispatchQueue.main` / `@MainActor` task,
+    /// avoiding starving `IOBluetooth` delegate callbacks (`rfcommChannelOpenComplete:`).
+    @MainActor
+    public static func connectAsync(
+        device: IOBluetoothDevice,
+        timeoutSeconds: TimeInterval = 15.0,
+        onStep: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> MacBluetoothTransport {
+        if !device.isConnected() {
+            onStep("底层蓝牙未连接，正在建立 ACL 连接…")
+            let aclStatus = try await openACLAsync(device: device, timeoutSeconds: min(10.0, timeoutSeconds))
+            guard aclStatus == kIOReturnSuccess else {
+                throw ChaosError.bluetooth(
+                    String(format: "无法建立蓝牙连接 (IOReturn=0x%08x)。请确认手环已在「ChaosConnect → 发起蓝牙配对」或已在系统蓝牙中连接。", UInt32(bitPattern: aclStatus))
+                )
+            }
+            onStep("底层蓝牙 ACL 连接已建立")
+        }
+
+        let chaosUUID = IOBluetoothSDPUUID(bytes: BluetoothDiscovery.chaosUUIDBytes, length: 16)
+        onStep("正在查询 SPP 服务通道（SDP）…")
+        _ = await performSDPAsync(device: device, uuids: [chaosUUID], timeoutSeconds: 4.0)
+
+        var chId: BluetoothRFCOMMChannelID = 19
+        if let rec = device.getServiceRecord(for: chaosUUID) {
+            var resolved: BluetoothRFCOMMChannelID = 0
+            if rec.getRFCOMMChannelID(&resolved) == kIOReturnSuccess && resolved != 0 {
+                chId = resolved
+            }
+        }
+        onStep("正在打开 RFCOMM 通道 \(chId)…")
+
+        return try await openRFCOMMAsync(device: device, channelID: chId, timeoutSeconds: timeoutSeconds)
+    }
+
+    @MainActor
+    private static func openACLAsync(device: IOBluetoothDevice, timeoutSeconds: TimeInterval) async throws -> IOReturn {
+        try await withCheckedThrowingContinuation { continuation in
+            let proxy = DeviceAsyncProxy()
+            var finished = false
+            func finish(_ status: IOReturn) {
+                guard !finished else { return }
+                finished = true
+                proxy.onConnectionComplete = nil
+                continuation.resume(returning: status)
+            }
+            proxy.onConnectionComplete = { status in
+                finish(status)
+            }
+            let res = device.openConnection(proxy, withPageTimeout: 8000, authenticationRequired: true)
+            if res != kIOReturnSuccess {
+                finish(res)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+                _ = proxy // keep proxy retained until timeout
+                finish(kIOReturnTimeout)
+            }
+        }
+    }
+
+    @MainActor
+    private static func performSDPAsync(device: IOBluetoothDevice, uuids: [Any], timeoutSeconds: TimeInterval) async -> IOReturn {
+        await withCheckedContinuation { continuation in
+            let proxy = DeviceAsyncProxy()
+            var finished = false
+            func finish(_ status: IOReturn) {
+                guard !finished else { return }
+                finished = true
+                proxy.onSDPComplete = nil
+                continuation.resume(returning: status)
+            }
+            proxy.onSDPComplete = { status in
+                finish(status)
+            }
+            let res = device.performSDPQuery(proxy, uuids: uuids)
+            if res != kIOReturnSuccess {
+                finish(res)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+                _ = proxy // keep proxy retained until timeout
+                finish(kIOReturnTimeout)
+            }
+        }
+    }
+
+    @MainActor
+    private static func openRFCOMMAsync(
+        device: IOBluetoothDevice,
+        channelID chId: BluetoothRFCOMMChannelID,
+        timeoutSeconds: TimeInterval
+    ) async throws -> MacBluetoothTransport {
+        try await withCheckedThrowingContinuation { continuation in
+            let proxy = RFCOMMDelegateProxy()
+            var channelOpt: IOBluetoothRFCOMMChannel?
+            var finished = false
+
+            func finish(_ result: Result<MacBluetoothTransport, Error>) {
+                guard !finished else { return }
+                finished = true
+                proxy.onOpenComplete = nil
+                continuation.resume(with: result)
+            }
+
+            proxy.onOpenComplete = { status in
+                if status == kIOReturnSuccess, let ch = channelOpt {
+                    finish(.success(MacBluetoothTransport(device: device, channel: ch, channelID: chId, delegateProxy: proxy)))
+                } else {
+                    channelOpt?.setDelegate(nil)
+                    channelOpt?.close()
+                    finish(.failure(ChaosError.bluetooth(
+                        String(format: "RFCOMM 通道 %d 握手失败或超时 (0x%08x)。请确认手环已启用 ChaosConnect 调试桥且未被其他设备/命令行进程占用。", chId, UInt32(bitPattern: status))
+                    )))
+                }
+            }
+
+            let res = device.openRFCOMMChannelAsync(&channelOpt, withChannelID: chId, delegate: proxy)
+            guard res == kIOReturnSuccess, let channel = channelOpt else {
+                finish(.failure(ChaosError.bluetooth(
+                    String(format: "打开 RFCOMM 通道 %d 失败 (0x%08x)", chId, UInt32(bitPattern: res))
+                )))
+                return
+            }
+
+            if channel.isOpen() {
+                finish(.success(MacBluetoothTransport(device: device, channel: channel, channelID: chId, delegateProxy: proxy)))
+                return
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+                _ = proxy
+                _ = channel
+                if !finished {
+                    channel.setDelegate(nil)
+                    channel.close()
+                    finish(.failure(ChaosError.bluetooth(
+                        String(format: "RFCOMM 通道 %d 握手失败或超时 (0x%08x)。请确认手环已启用 ChaosConnect 调试桥且未被其他设备/命令行进程占用。", chId, UInt32(bitPattern: kIOReturnTimeout))
+                    )))
+                }
+            }
+        }
     }
 
     private func handleIncoming(_ chunk: Data) {

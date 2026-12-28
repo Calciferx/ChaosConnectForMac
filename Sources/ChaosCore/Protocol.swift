@@ -65,6 +65,9 @@ public enum Op {
     public static let settingsWrite: UInt8 = 0x71
     public static let settingsResult: UInt8 = 0x72
     public static let settingsApply: UInt8 = 0x73
+    public static let wfInstall: UInt8 = 0x80
+    public static let wfSelect: UInt8 = 0x81
+    public static let wfDelete: UInt8 = 0x82
 }
 
 public enum MobilePermission {
@@ -89,6 +92,15 @@ public enum MobilePermission {
             return nsh
         case Op.settingsList, Op.settingsWrite, Op.settingsResult, Op.settingsApply:
             return control
+        case Op.wfInstall:
+            if let flags = payload.last, (flags & 0x01) != 0 {
+                return write | manage
+            }
+            return write
+        case Op.wfSelect:
+            return write
+        case Op.wfDelete:
+            return manage
         case Op.setDev:
             return payload.first == 1 ? developer : 0
         default:
@@ -476,14 +488,18 @@ public extension Data {
     }
 }
 
-public struct Negotiation: Codable, Equatable {
+public struct Negotiation: Codable, Equatable, Sendable {
     public let chunk: Int
     public let capabilities: UInt8
     public let maximumPath: Int
     public let window: Int
+
+    public var supportsWatchfaceHotInstall: Bool {
+        (capabilities & 0x40) != 0
+    }
 }
 
-public struct DevicePermission: Codable, Equatable {
+public struct DevicePermission: Codable, Equatable, Sendable {
     public let connected: Bool
     public let developer: Bool
     public let policy: Int
@@ -516,7 +532,7 @@ public struct DevicePermission: Codable, Equatable {
     }
 }
 
-public struct AndroidAccess: Codable, Equatable {
+public struct AndroidAccess: Codable, Equatable, Sendable {
     public let android: Bool
     public let connectionPolicy: Int
     public let authorization: Int
@@ -564,7 +580,7 @@ public struct AndroidAccess: Codable, Equatable {
     }
 }
 
-public struct RemoteEntry: Codable, Equatable {
+public struct RemoteEntry: Codable, Equatable, Sendable {
     public let name: String
     public let directory: Bool
     public let size: UInt32
@@ -578,7 +594,7 @@ public struct DirectoryPage: Codable, Equatable {
     public var hasMore: Bool { offset + entries.count < total }
 }
 
-public struct RemoteStat: Codable, Equatable {
+public struct RemoteStat: Codable, Equatable, Sendable {
     public let directory: Bool
     public let size: UInt32
     public let modifiedAt: UInt32

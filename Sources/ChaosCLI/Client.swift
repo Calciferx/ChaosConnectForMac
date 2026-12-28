@@ -362,11 +362,11 @@ final class ChaosClient {
         fflush(stderr)
     }
 
-    static func execCommand(_ command: String) -> Int32 {
+    static func execCommand(_ command: String, timeout: Double? = nil) -> Int32 {
         guard let conn = requireConnection() else { return 1 }
         defer { conn.close() }
         do {
-            try conn.sendJSON(DaemonRequest(cmd: "exec", command: command))
+            try conn.sendJSON(DaemonRequest(cmd: "exec", command: command, timeoutSeconds: timeout))
             while let line = conn.readLine() {
                 let evt = try JSONDecoder().decode(DaemonEvent.self, from: line)
                 switch evt.type {
@@ -375,7 +375,11 @@ final class ChaosClient {
                         FileHandle.standardOutput.write(raw)
                     }
                 case "ok":
-                    return 0
+                    let code = evt.exitCode ?? 0
+                    if code != 0 && (code & 0xFF) == 0 {
+                        return 1
+                    }
+                    return code
                 case "error":
                     fputs("错误：\(evt.message ?? "执行失败")\n", stderr)
                     return 1
@@ -502,5 +506,226 @@ final class ChaosClient {
         conn.close()
         outGroup.wait()
         return 0
+    }
+
+    static func watchfaceInspect(localPath: String) -> Int32 {
+        let url = URL(fileURLWithPath: localPath).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            fputs("错误：本地表盘文件不存在或是目录：\(url.path)\n", stderr)
+            return 1
+        }
+        do {
+            let info = try WatchfacePackageParser.inspect(url: url)
+            print("文件：\(url.path)")
+            print("表盘 ID：\(info.id)")
+            print("名称：\(info.name.isEmpty ? "-" : info.name)")
+            if !info.styleName.isEmpty && info.styleName != info.name {
+                print("样式名：\(info.styleName)")
+            }
+            print("版本：0x\(String(format: "%08X", info.version))")
+            if info.previewWidth > 0 && info.previewHeight > 0 {
+                print("预览图：\(info.previewWidth)x\(info.previewHeight)")
+            }
+            print("大小：\(info.fileSize) 字节 (\(formatBytes(info.fileSize)))")
+            return 0
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    static func watchfaceList() -> Int32 {
+        guard let conn = requireConnection() else { return 1 }
+        defer { conn.close() }
+        do {
+            try conn.sendJSON(DaemonRequest(cmd: "wf_list"))
+            guard let line = conn.readLine() else {
+                fputs("错误：守护进程无响应\n", stderr)
+                return 1
+            }
+            let evt = try JSONDecoder().decode(DaemonEvent.self, from: line)
+            if evt.type == "error" {
+                fputs("错误：\(evt.message ?? "读取表盘列表失败")\n", stderr)
+                return 1
+            }
+            let list = evt.watchfaces ?? []
+            if list.isEmpty {
+                print("(未找到表盘记录)")
+                return 0
+            }
+            print("手环表盘列表（共 \(list.count) 个）：")
+            for w in list {
+                let tag: String
+                switch w.source {
+                case "builtin": tag = "内置"
+                case "market": tag = "市场"
+                case "aod": tag = "息屏"
+                case "pending": tag = "待重启"
+                default: tag = w.source
+                }
+                let hiddenMark = w.hidden ? " [已隐藏]" : ""
+                let verStr = w.version > 0 ? String(format: "v0x%llx", w.version) : "-"
+                let nameStr = w.name.isEmpty ? "-" : w.name
+                print(String(format: "  [%@]  %-16@  %-10@  %@%@", tag, (w.id as NSString), (verStr as NSString), nameStr, hiddenMark))
+            }
+            return 0
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    static func watchfaceInstall(
+        localPath: String,
+        mode: WatchfaceInstallMode,
+        force: Bool,
+        select: Bool,
+        reboot: Bool
+    ) -> Int32 {
+        let localURL = URL(fileURLWithPath: localPath).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            fputs("错误：本地表盘文件不存在或是目录：\(localURL.path)\n", stderr)
+            return 1
+        }
+        // Fail fast locally before connecting to daemon
+        do {
+            let info = try WatchfacePackageParser.inspect(url: localURL)
+            let label = info.name.isEmpty ? info.id : "\(info.name) (\(info.id))"
+            fputs("表盘：\(label)，大小 \(formatBytes(info.fileSize))，模式 \(mode.rawValue)\n", stderr)
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+
+        guard let conn = requireConnection() else { return 1 }
+        defer { conn.close() }
+        let start = Date()
+        var drewProgress = false
+        do {
+            try conn.sendJSON(DaemonRequest(
+                cmd: "wf_install",
+                localPath: localURL.path,
+                overwrite: force,
+                wfMode: mode.rawValue,
+                wfSelect: select,
+                wfReboot: reboot
+            ))
+            while let line = conn.readLine() {
+                let evt = try JSONDecoder().decode(DaemonEvent.self, from: line)
+                switch evt.type {
+                case "progress":
+                    drewProgress = true
+                    renderProgress(label: "上传表盘", completed: evt.completed ?? 0, total: evt.total ?? 0, start: start)
+                case "status_msg":
+                    if drewProgress {
+                        fputs("\n", stderr)
+                        drewProgress = false
+                    }
+                    if let msg = evt.message {
+                        fputs("\(msg)\n", stderr)
+                    }
+                case "wf_result", "ok":
+                    if drewProgress { fputs("\n", stderr) }
+                    print(evt.message ?? evt.watchfaceResult?.message ?? "表盘安装完成")
+                    return 0
+                case "error":
+                    if drewProgress { fputs("\n", stderr) }
+                    if evt.code == 4 && !force {
+                        fputs("错误：手环已存在同 ID 表盘。如需覆盖重装，请加 `-f` 参数重试。\n", stderr)
+                    } else if (evt.code == 12 || evt.code == 1) && mode == .hot {
+                        fputs("错误：当前手环端未支持热安装协议（0x80）。请更新手环端 ChaosConnect 模块，或改用 `--mode reboot`。\n", stderr)
+                    } else {
+                        fputs("错误：\(evt.message ?? "表盘安装失败")\n", stderr)
+                    }
+                    return 1
+                default:
+                    break
+                }
+            }
+            if drewProgress { fputs("\n", stderr) }
+            fputs("错误：连接意外中断\n", stderr)
+            return 1
+        } catch {
+            if drewProgress { fputs("\n", stderr) }
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    static func watchfaceSelect(id: String) -> Int32 {
+        do {
+            try WatchfacePackageParser.validateWatchfaceID(id)
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        guard let conn = requireConnection() else { return 1 }
+        defer { conn.close() }
+        do {
+            try conn.sendJSON(DaemonRequest(cmd: "wf_select", wfId: id))
+            guard let line = conn.readLine() else {
+                fputs("错误：守护进程无响应\n", stderr)
+                return 1
+            }
+            let evt = try JSONDecoder().decode(DaemonEvent.self, from: line)
+            if evt.type == "error" {
+                if evt.code == 12 || evt.code == 1 {
+                    fputs("错误：当前手环端未支持热切换协议（0x81），请更新手环端 ChaosConnect 模块。\n", stderr)
+                } else {
+                    fputs("错误：\(evt.message ?? "表盘切换失败")\n", stderr)
+                }
+                return 1
+            }
+            print(evt.message ?? "已切换到表盘：\(id)")
+            return 0
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    static func watchfaceRemove(id: String, mode: WatchfaceInstallMode, reboot: Bool) -> Int32 {
+        do {
+            try WatchfacePackageParser.validateWatchfaceID(id)
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+        guard let conn = requireConnection() else { return 1 }
+        defer { conn.close() }
+        do {
+            try conn.sendJSON(DaemonRequest(
+                cmd: "wf_rm",
+                wfId: id,
+                wfMode: mode.rawValue,
+                wfReboot: reboot
+            ))
+            while let line = conn.readLine() {
+                let evt = try JSONDecoder().decode(DaemonEvent.self, from: line)
+                switch evt.type {
+                case "status_msg":
+                    if let msg = evt.message { fputs("\(msg)\n", stderr) }
+                case "wf_result", "ok":
+                    print(evt.message ?? evt.watchfaceResult?.message ?? "表盘卸载完成")
+                    return 0
+                case "error":
+                    if (evt.code == 12 || evt.code == 1) && mode == .hot {
+                        fputs("错误：当前手环端未支持热卸载协议（0x82）。请更新手环端 ChaosConnect 模块，或改用 `--mode reboot`。\n", stderr)
+                    } else {
+                        fputs("错误：\(evt.message ?? "表盘卸载失败")\n", stderr)
+                    }
+                    return 1
+                default:
+                    break
+                }
+            }
+            fputs("错误：连接意外中断\n", stderr)
+            return 1
+        } catch {
+            fputs("错误：\(error.localizedDescription)\n", stderr)
+            return 1
+        }
     }
 }

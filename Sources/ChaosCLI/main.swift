@@ -13,7 +13,7 @@ func printUsage() {
 
     NSH 终端:
       chaos shell                                   进入交互式手环 NSH 终端（Ctrl+] 或 Ctrl+D 退出）
-      chaos exec <command>                          在手环 NSH 执行单条命令并输出结果
+      chaos exec [--timeout <sec>] <command>        在手环 NSH 执行单条命令并输出结果与退出码
 
     文件管理:
       chaos ls [remote_path]                        列出目录（默认 /data）
@@ -24,6 +24,17 @@ func printUsage() {
       chaos rm <remote_path> [-r]                   删除文件（-r 删除空目录）
       chaos mv <from> <to>                          重命名或移动
       chaos cp <from> <to> [-f]                     手环端复制文件（-f 覆盖）
+
+    表盘管理 (别名 wf):
+      chaos watchface inspect <local.bin>           校验并查看本地表盘 .bin 信息
+      chaos watchface list                          列出手环表盘列表
+      chaos watchface install <local.bin> [选项]    安装表盘到小米手环
+        --mode auto|hot|reboot                      auto(默认,优先热安装)/hot(免重启)/reboot(落盘重建索引+重启)
+        -f, --force                                 覆盖已存在的同 ID 表盘
+        --select / --no-select                      热安装后是否立即切换（默认 --select）
+        --no-reboot                                 reboot 模式下仅落盘与标记重建索引，不自动重启
+      chaos watchface select <id>                   立即切换到指定表盘（热切换）
+      chaos watchface rm <id> [选项]                卸载指定表盘（支持 --mode auto|hot|reboot、--no-reboot）
 
     典型工作流:
       1. 手环打开「ChaosConnect → 发起蓝牙配对」（或先在 Mac 蓝牙连上手环）
@@ -165,15 +176,145 @@ func runCLI() -> Int32 {
         return ChaosClient.shell()
 
     case "exec":
-        guard !rest.isEmpty else {
-            fputs("用法：chaos exec <command>\n", stderr)
+        var timeout: Double?
+        var cmdArgs = rest
+        if cmdArgs.count >= 2, (cmdArgs[0] == "--timeout" || cmdArgs[0] == "-t"), let sec = Double(cmdArgs[1]), sec > 0 {
+            timeout = sec
+            cmdArgs = Array(cmdArgs.dropFirst(2))
+        }
+        guard !cmdArgs.isEmpty else {
+            fputs("用法：chaos exec [--timeout <seconds>] <command>\n", stderr)
             return 1
         }
-        return ChaosClient.execCommand(rest.joined(separator: " "))
+        return ChaosClient.execCommand(cmdArgs.joined(separator: " "), timeout: timeout)
+
+    case "watchface", "wf":
+        return runWatchfaceCLI(rest)
 
     default:
         fputs("未知命令：\(cmd)\n", stderr)
         printUsage()
+        return 1
+    }
+}
+
+func runWatchfaceCLI(_ args: [String]) -> Int32 {
+    guard let sub = args.first else {
+        fputs("""
+        用法:
+          chaos watchface inspect <local.bin>
+          chaos watchface list
+          chaos watchface install <local.bin> [--mode auto|hot|reboot] [-f] [--select|--no-select] [--no-reboot]
+          chaos watchface select <id>
+          chaos watchface rm <id> [--mode auto|hot|reboot] [--no-reboot]
+        \n
+        """, stderr)
+        return 1
+    }
+    let rest = Array(args.dropFirst())
+    switch sub {
+    case "inspect", "info":
+        guard let path = rest.first else {
+            fputs("用法：chaos watchface inspect <local.bin>\n", stderr)
+            return 1
+        }
+        return ChaosClient.watchfaceInspect(localPath: path)
+
+    case "list", "ls":
+        return ChaosClient.watchfaceList()
+
+    case "install", "add":
+        var mode: WatchfaceInstallMode = .auto
+        var force = false
+        var select = true
+        var reboot = true
+        var fileArg: String?
+        var i = 0
+        while i < rest.count {
+            switch rest[i] {
+            case "-f", "--force":
+                force = true
+            case "--select":
+                select = true
+            case "--no-select":
+                select = false
+            case "--no-reboot":
+                reboot = false
+            case "--reboot":
+                reboot = true
+            case "--mode", "-m":
+                guard i + 1 < rest.count, let parsed = WatchfaceInstallMode(rawValue: rest[i + 1].lowercased()) else {
+                    fputs("错误：--mode 仅支持 auto | hot | reboot\n", stderr)
+                    return 1
+                }
+                mode = parsed
+                i += 1
+            case "--hot":
+                mode = .hot
+            default:
+                if rest[i].hasPrefix("-") {
+                    fputs("未知参数：\(rest[i])\n", stderr)
+                    return 1
+                }
+                if fileArg == nil {
+                    fileArg = rest[i]
+                } else {
+                    fputs("多余参数：\(rest[i])\n", stderr)
+                    return 1
+                }
+            }
+            i += 1
+        }
+        guard let path = fileArg else {
+            fputs("用法：chaos watchface install <local.bin> [--mode auto|hot|reboot] [-f] [--select|--no-select] [--no-reboot]\n", stderr)
+            return 1
+        }
+        return ChaosClient.watchfaceInstall(localPath: path, mode: mode, force: force, select: select, reboot: reboot)
+
+    case "select", "use", "switch":
+        guard let id = rest.first else {
+            fputs("用法：chaos watchface select <id>\n", stderr)
+            return 1
+        }
+        return ChaosClient.watchfaceSelect(id: id)
+
+    case "rm", "remove", "delete", "uninstall":
+        var mode: WatchfaceInstallMode = .auto
+        var reboot = true
+        var idArg: String?
+        var i = 0
+        while i < rest.count {
+            switch rest[i] {
+            case "--no-reboot":
+                reboot = false
+            case "--reboot":
+                reboot = true
+            case "--mode", "-m":
+                guard i + 1 < rest.count, let parsed = WatchfaceInstallMode(rawValue: rest[i + 1].lowercased()) else {
+                    fputs("错误：--mode 仅支持 auto | hot | reboot\n", stderr)
+                    return 1
+                }
+                mode = parsed
+                i += 1
+            case "--hot":
+                mode = .hot
+            default:
+                if rest[i].hasPrefix("-") {
+                    fputs("未知参数：\(rest[i])\n", stderr)
+                    return 1
+                }
+                if idArg == nil { idArg = rest[i] }
+            }
+            i += 1
+        }
+        guard let id = idArg else {
+            fputs("用法：chaos watchface rm <id> [--mode auto|hot|reboot] [--no-reboot]\n", stderr)
+            return 1
+        }
+        return ChaosClient.watchfaceRemove(id: id, mode: mode, reboot: reboot)
+
+    default:
+        fputs("未知 watchface 子命令：\(sub)\n", stderr)
         return 1
     }
 }

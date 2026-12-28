@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "ChaosCore", targets: ["ChaosCore"]),
         .executable(name: "chaos", targets: ["ChaosCLI"]),
+        .executable(name: "ChaosConnectApp", targets: ["ChaosConnectApp"]),
     ],
     targets: [
         .target(
@@ -24,6 +25,17 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("Foundation"),
+            ]
+        ),
+        .executableTarget(
+            name: "ChaosConnectApp",
+            dependencies: ["ChaosCore"],
+            linkerSettings: [
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("IOBluetooth"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("UniformTypeIdentifiers"),
             ]
         ),
         .testTarget(

@@ -22,10 +22,15 @@ struct DaemonRequest: Codable {
     var dropBT: Bool?
     var dataBase64: String?
     var command: String?
+    var timeoutSeconds: Double?
+    var wfId: String?
+    var wfMode: String?
+    var wfSelect: Bool?
+    var wfReboot: Bool?
 }
 
 struct DaemonEvent: Codable {
-    let type: String // "ok", "error", "progress", "status", "ls", "stat", "nsh_ready", "nsh_out", "nsh_exit"
+    let type: String // "ok", "error", "progress", "status", "status_msg", "ls", "stat", "nsh_ready", "nsh_out", "nsh_exit", "wf_list", "wf_result"
     var message: String?
     var code: Int?
     var snapshot: SessionSnapshot?
@@ -36,6 +41,9 @@ struct DaemonEvent: Codable {
     var dataBase64: String?
     var nshState: Int?
     var nshError: Int32?
+    var exitCode: Int32?
+    var watchfaces: [WatchfaceEntry]?
+    var watchfaceResult: WatchfaceInstallResult?
 }
 
 final class LineSocket {
